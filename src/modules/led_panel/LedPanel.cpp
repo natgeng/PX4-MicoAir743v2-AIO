@@ -2,8 +2,10 @@
  * led_panel 主模块
  *
  * 这个文件只做四件事：
- *   1. 决定「灯板该显示哪种模式」——拨杆优先，否则用参数
- *   2. 在一般模式（mode 7）下判断子状态：启动 / 自检 / 可解锁 / 已解锁 / 禁止解锁
+ *   1. 把两个拨杆解析成「类别 + 种类」，再组合成灯板模式号
+ *      （主拨杆选类别，副拨杆选类别里的第几种，见 mapMode()）
+ *   2. 在一般模式（mode 7）下判断子状态：启动 / 自检 / 可解锁 / 已解锁 / 错误位图
+ *      并算出两个运行时标志：水平定位丢失、电量低于安全值
  *   3. 把状态打包成 7 字节以内的帧，从 TX8（UART8）发给 CH32V003
  *   4. 状态不变时按 2 s 心跳重发，让灯板的 3 s 失联看门狗不至于误判
  ****************************************************************************/
@@ -149,29 +151,102 @@ bool LedPanel::writeFrame(uint8_t cmd, const uint8_t *data, uint8_t len)
 	return true;
 }
 
-// 拨杆位置 -> 模式；未配置通道或遥控失效时退回参数里的固定模式
-uint8_t LedPanel::selectedMode() const
+// 类别 x 种类 -> 灯板模式号。种类是「类别内的序号」，越界一律回落到 0。
+uint8_t led_panel::mapMode(uint8_t category, uint8_t sub)
 {
-	const int32_t channel = _param_rc_ch.get();
+	if (sub > led_panel::kMaxSub) {
+		sub = 0;
+	}
 
-	if (channel <= 0 || !_manual.valid) {
-		return static_cast<uint8_t>(math::constrain(_param_mode.get(), static_cast<int32_t>(0),
-				static_cast<int32_t>(led_panel::kMaxMode)));
+	switch (category) {
+	case led_panel::CatOff:
+		return led_panel::ModeOff;
+
+	case led_panel::CatSteady:
+		// 0 红常亮 / 1 蓝常亮 / 2 全灭
+		return (sub == 0) ? led_panel::ModeRedSteady
+		       : (sub == 1) ? led_panel::ModeBlueSteady
+		       : led_panel::ModeOff;
+
+	case led_panel::CatLanguage:
+		// 0 状态灯语 / 1 通道自检点名 / 2 强制错误位图（仍走 mode 7）
+		return (sub == 1) ? led_panel::ModeSelftest : led_panel::ModeStatus;
+
+	case led_panel::CatPolice:
+		// 0 对分 / 1 全闪 / 2 双闪，与固件的模式号 3/4/5 一一对应
+		return static_cast<uint8_t>(led_panel::ModePoliceSplit + sub);
+
+	default:
+		return led_panel::ModeOff;
+	}
+}
+
+// 三档拨杆 -> 0/1/2；未配置通道或遥控失效时返回 -1，交给固定参数
+int LedPanel::switchPosition(int32_t channel) const
+{
+	if (channel <= 0 || channel > static_cast<int32_t>(led_panel::kAuxChannels) || !_manual.valid) {
+		return -1;
 	}
 
 	const float aux = auxValue(static_cast<uint8_t>(channel));
 
-	int32_t mode = _param_pos_mid.get();
-
 	if (aux > 0.33f) {
-		mode = _param_pos_hi.get();
+		return 0;   // 上
 
 	} else if (aux < -0.33f) {
-		mode = _param_pos_lo.get();
+		return 2;   // 下
 	}
 
-	return static_cast<uint8_t>(math::constrain(mode, static_cast<int32_t>(0),
-			static_cast<int32_t>(led_panel::kMaxMode)));
+	return 1;       // 中
+}
+
+// 主拨杆 -> 类别。非法值退回「灯语」，因为那是唯一会报告飞行状态的一档。
+uint8_t LedPanel::selectedCategory() const
+{
+	int32_t value = _param_cat.get();
+
+	switch (switchPosition(_param_cat_ch.get())) {
+	case 0: value = _param_cat_hi.get(); break;
+
+	case 1: value = _param_cat_mid.get(); break;
+
+	case 2: value = _param_cat_lo.get(); break;
+
+	default: break;
+	}
+
+	if (value < led_panel::CatOff || value > led_panel::kMaxCategory) {
+		return led_panel::CatLanguage;
+	}
+
+	return static_cast<uint8_t>(value);
+}
+
+// 副拨杆 -> 类别内的种类序号
+uint8_t LedPanel::selectedSub() const
+{
+	int32_t value = _param_sub.get();
+
+	switch (switchPosition(_param_sub_ch.get())) {
+	case 0: value = _param_sub_hi.get(); break;
+
+	case 1: value = _param_sub_mid.get(); break;
+
+	case 2: value = _param_sub_lo.get(); break;
+
+	default: break;
+	}
+
+	if (value < 0 || value > static_cast<int32_t>(led_panel::kMaxSub)) {
+		return 0;
+	}
+
+	return static_cast<uint8_t>(value);
+}
+
+uint8_t LedPanel::selectedMode() const
+{
+	return led_panel::mapMode(_category, _sub);
 }
 
 float LedPanel::auxValue(uint8_t channel) const
@@ -187,27 +262,71 @@ float LedPanel::auxValue(uint8_t channel) const
 	}
 }
 
-// 不允许解锁时，尽量给一个能让用户直接动手的原因码
-uint8_t LedPanel::denyReason() const
+// pre-flight 检查没过时，挑一个最能让用户直接动手的错误编号。
+// 顺序按「最容易排除的排前面」：先看遥控和电池，再看估计器。
+uint8_t LedPanel::errorCode() const
 {
 	if (!_manual.valid) {
-		return led_panel::ReasonRc;
+		return led_panel::ErrorRc;
 	}
 
-	if (!_battery.connected || _battery.warning != battery_status_s::WARNING_NONE) {
-		return led_panel::ReasonBattery;
+	if (!_battery.connected) {
+		return led_panel::ErrorBattery;
 	}
 
-	if (!_estimator_flags.cs_tilt_align || !_estimator_flags.cs_yaw_align) {
-		return led_panel::ReasonEstimator;
+	if (_battery.warning != battery_status_s::WARNING_NONE) {
+		return led_panel::ErrorBatteryLow;
 	}
 
-	return led_panel::ReasonOther;
+	if (!_estimator_flags.cs_tilt_align) {
+		return led_panel::ErrorTilt;
+	}
+
+	if (!_estimator_flags.cs_yaw_align) {
+		return led_panel::ErrorYaw;
+	}
+
+	if (_estimator_flags.cs_mag_fault || _estimator_flags.cs_mag_field_disturbed) {
+		return led_panel::ErrorMag;
+	}
+
+	if (!_local_pos.xy_valid) {
+		return led_panel::ErrorNoPosition;
+	}
+
+	// 四个高度源一个都没在融合，说明气压计/测距/视觉/GPS 全都没有高度
+	if (!_estimator_flags.cs_baro_hgt && !_estimator_flags.cs_rng_hgt
+	    && !_estimator_flags.cs_ev_hgt && !_estimator_flags.cs_gps_hgt) {
+		return led_panel::ErrorNoHeight;
+	}
+
+	return led_panel::ErrorOther;
 }
 
-uint8_t LedPanel::statusSubState(uint8_t &reason) const
+// 运行时标志：与子状态无关，可以叠加，灯板按优先级显示
+uint8_t LedPanel::runtimeFlags() const
 {
-	reason = led_panel::ReasonNone;
+	uint8_t flags = led_panel::FlagNone;
+	const bool armed = (_status.arming_state == vehicle_status_s::ARMING_STATE_ARMED);
+
+	// 电量：电压告警一律报警；电池彻底断开只在解锁后才报警，
+	// 否则会盖掉未解锁时的错误编号位图（电池未接 = 2 号）。
+	if (_battery.warning >= battery_status_s::WARNING_LOW || (! _battery.connected && armed)) {
+		flags |= led_panel::FlagBattLow;
+	}
+
+	// 水平定位：只看有没有 xy，不关心来源是 VIO、GNSS 还是光流。
+	// 只在解锁后报警 —— 未解锁时没有定位本来就常见，交给错误编号位图去表达。
+	if (armed && !_local_pos.xy_valid) {
+		flags |= led_panel::FlagPosLost;
+	}
+
+	return flags;
+}
+
+uint8_t LedPanel::statusSubState(uint8_t &code) const
+{
+	code = led_panel::ErrorNone;
 
 	if (_status.arming_state == vehicle_status_s::ARMING_STATE_ARMED) {
 		return led_panel::StatusArmed;
@@ -217,11 +336,11 @@ uint8_t LedPanel::statusSubState(uint8_t &reason) const
 		return led_panel::StatusArmReady;
 	}
 
-	reason = denyReason();
-	return led_panel::StatusDenied;
+	code = errorCode();
+	return led_panel::StatusError;
 }
 
-void LedPanel::pushState(uint8_t mode, uint8_t status, uint8_t reason)
+void LedPanel::pushState(uint8_t mode, uint8_t status, uint8_t code, uint8_t flags)
 {
 	const hrt_abstime now = hrt_absolute_time();
 	const bool heartbeat_due = (_last_tx == 0) || (now - _last_tx > kHeartbeatUs);
@@ -241,12 +360,14 @@ void LedPanel::pushState(uint8_t mode, uint8_t status, uint8_t reason)
 	// 心跳到期时也要重发：灯板可能中途掉电重启，只发模式帧会让它一直停在"启动红灯"，
 	// 而 PX4 这边因为状态没变不会再发 CMD 0x02。
 	if (mode == led_panel::ModeStatus
-	    && (status != _last_status || reason != _last_reason || heartbeat_due)) {
-		const uint8_t data[2] {status, reason};
+	    && (status != _last_status || code != _last_code || flags != _last_flags || heartbeat_due)) {
+		// LEN = 3：子状态 / 错误编号 / 运行时标志
+		const uint8_t data[3] {status, code, flags};
 
-		if (writeFrame(0x02, data, 2)) {
+		if (writeFrame(0x02, data, 3)) {
 			_last_status = status;
-			_last_reason = reason;
+			_last_code = code;
+			_last_flags = flags;
 			sent = true;
 		}
 	}
@@ -280,6 +401,7 @@ void LedPanel::Run()
 	_status_sub.update(&_status);
 	_battery_sub.update(&_battery);
 	_estimator_flags_sub.update(&_estimator_flags);
+	_local_pos_sub.update(&_local_pos);
 
 	// 关闭时不占用串口，把 TX8 还给 MAVLink
 	if (_param_en.get() <= 0) {
@@ -301,23 +423,30 @@ void LedPanel::Run()
 		}
 	}
 
-	uint8_t mode = led_panel::ModeOff;
+	_category = selectedCategory();
+	_sub = selectedSub();
+	const uint8_t mode = selectedMode();
 	uint8_t status = led_panel::StatusBoot;
-	uint8_t reason = led_panel::ReasonNone;
+	uint8_t code = led_panel::ErrorNone;
+	uint8_t flags = led_panel::FlagNone;
 
-	// 启动序列优先于拨杆：先红灯，再扫灯，然后才交给拨杆/参数
-	if (!_boot_done) {
+	// 自检灯语只在「灯语类别」下启用：主拨杆不在灯语档时直接跳过启动序列，
+	// 之后再拨回来也不会补跑。
+	if (mode != led_panel::ModeStatus) {
+		_boot_done = true;
+
+	} else if (!_boot_done) {
 		const hrt_abstime elapsed = now - _start_time;
 
 		if (_param_selftest.get() <= 0) {
 			_boot_done = true;
 
 		} else if (elapsed < kBootRedUs) {
-			pushState(led_panel::ModeStatus, led_panel::StatusBoot, led_panel::ReasonNone);
+			pushState(led_panel::ModeStatus, led_panel::StatusBoot, led_panel::ErrorNone, led_panel::FlagNone);
 			return;
 
 		} else if (elapsed < kBootSelftestUs) {
-			pushState(led_panel::ModeStatus, led_panel::StatusSelftest, led_panel::ReasonNone);
+			pushState(led_panel::ModeStatus, led_panel::StatusSelftest, led_panel::ErrorNone, led_panel::FlagNone);
 			return;
 
 		} else {
@@ -325,13 +454,20 @@ void LedPanel::Run()
 		}
 	}
 
-	mode = selectedMode();
-
 	if (mode == led_panel::ModeStatus) {
-		status = statusSubState(reason);
+		// 灯语类别 + 种类 2 = 不管飞控状态，强制把当前错误编号打成位图（调试用）
+		if (_category == led_panel::CatLanguage && _sub == 2) {
+			status = led_panel::StatusError;
+			code = errorCode();
+
+		} else {
+			status = statusSubState(code);
+		}
+
+		flags = runtimeFlags();
 	}
 
-	pushState(mode, status, reason);
+	pushState(mode, status, code, flags);
 }
 
 int LedPanel::task_spawn(int argc, char *argv[])
@@ -351,11 +487,17 @@ int LedPanel::task_spawn(int argc, char *argv[])
 int LedPanel::print_status()
 {
 	PX4_INFO("port: %s  fd: %d  serial: %" PRId32, _port, _fd, _param_serial.get());
-	PX4_INFO("enabled: %" PRId32 "  rc channel: %" PRId32 "  fixed mode: %" PRId32,
-		 _param_en.get(), _param_rc_ch.get(), _param_mode.get());
-	PX4_INFO("switch: hi=%" PRId32 " mid=%" PRId32 " lo=%" PRId32,
-		 _param_pos_hi.get(), _param_pos_mid.get(), _param_pos_lo.get());
-	PX4_INFO("last frame: mode %u status %u reason %u", _last_mode, _last_status, _last_reason);
+	PX4_INFO("enabled: %" PRId32, _param_en.get());
+	PX4_INFO("category switch: ch=%" PRId32 " hi=%" PRId32 " mid=%" PRId32 " lo=%" PRId32 " fixed=%" PRId32,
+		 _param_cat_ch.get(), _param_cat_hi.get(), _param_cat_mid.get(), _param_cat_lo.get(), _param_cat.get());
+	PX4_INFO("sub switch:      ch=%" PRId32 " hi=%" PRId32 " mid=%" PRId32 " lo=%" PRId32 " fixed=%" PRId32,
+		 _param_sub_ch.get(), _param_sub_hi.get(), _param_sub_mid.get(), _param_sub_lo.get(), _param_sub.get());
+	PX4_INFO("resolved: category %u sub %u -> mode %u", _category, _sub, selectedMode());
+	PX4_INFO("last frame: mode %u status %u code %u flags 0x%02x", _last_mode, _last_status, _last_code,
+		 _last_flags);
+	PX4_INFO("xy_valid %d  battery warning %u connected %d  armed %d",
+		 _local_pos.xy_valid, _battery.warning, _battery.connected,
+		 _status.arming_state == vehicle_status_s::ARMING_STATE_ARMED);
 	PX4_INFO("frames sent: %" PRIu32 "  errors: %" PRIu32, _tx_count, _tx_errors);
 	return 0;
 }
@@ -374,16 +516,37 @@ PX4 only decides *what* the board shows; the animation itself (breathing,
 sweeps, blink language) runs locally on the CH32V003 at 115200 8N1, so nothing
 here is timing critical and the panel keeps working if the link stalls.
 
-Three switch positions map to three modes, defaulting to
-hi = red steady, mid = status, lo = blue steady. The two end positions can be
-replaced by the police patterns from the ground station.
+Two three-position switches combine into one mode:
+
+  main switch  LED_CAT_CH  picks the category
+  sub switch   LED_SUB_CH  picks which variant inside that category
+
+  category  sub 0        sub 1          sub 2
+  off       -            -              -
+  steady    red          blue           dark
+  language  status       channel sweep  forced error bitmap
+  police    split        flash          wig-wag
+
+Either channel may be left at 0, in which case LED_CAT / LED_SUB are used
+instead, so the module also works with no switches at all. An out-of-range
+category falls back to the status light language, since that is the only one
+that reports flight state.
+
+Steady red and steady blue outrank every other light language: while they are
+selected the board ignores status sub states, the error bitmap and both alarms.
 
 Status mode (mode 7) follows the vehicle:
   boot            all red, static
   self test       outer ring turns blue one by one
   arm ready       outer ring breathes blue, centre red
-  armed           centre blue
-  denied          red blink language, number of blinks = reason code
+  armed           all seven blue, static
+  error           error number as a 7-bit binary bitmap (LED1 = bit0, lit = red)
+
+Two runtime flags override the sub state:
+  position lost   all blue, 2 Hz blink; clears back to steady blue once xy is
+                  valid again. Only asserted while armed, and it does not care
+                  whether the position comes from VIO, GNSS or optical flow.
+  battery low     all red / all blue alternating at 1.67 Hz; highest priority
 
 Requires TX8 to be free: MAV_2_CONFIG defaults to TELEM4 (= UART8), so set
 MAV_2_CONFIG = 0 before using this module.
