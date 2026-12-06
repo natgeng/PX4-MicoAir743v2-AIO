@@ -23,13 +23,15 @@
 |---|---|---|
 | [`fix/bdshot-micoair743v2-aio`](https://github.com/natgeng/PX4-MicoAir743v2-AIO/tree/fix/bdshot-micoair743v2-aio) | 双向 DShot 修复 —— 让本板的 RPM 遥测能用 | 可用 |
 | [`feat/flip-recovery`](https://github.com/natgeng/PX4-MicoAir743v2-AIO/tree/feat/flip-recovery) | 侧翻 / 倒扣自动翻正 —— 新增一个飞行模式 | 模式/算法/电调换向已验证，驱动时序待接入 |
+| [`feat/led-panel`](https://github.com/natgeng/PX4-MicoAir743v2-AIO/tree/feat/led-panel) | 外接状态灯板 —— TX8 驱动 CH32V003 七灯板，含三档拨杆与解锁灯语 | 待编译验证 |
 
-两个分支各自独立编译，都**已包含** `bdshot` 修复。
+各分支独立编译，都**已包含** `bdshot` 修复。
 
 ```
 v1.17.0
   └── fix/bdshot-micoair743v2-aio   （双向 DShot 修复）
-        └── feat/flip-recovery      （+ 侧翻自动纠正）
+        ├── feat/flip-recovery      （+ 侧翻自动纠正）
+        └── feat/led-panel          （+ 外接状态灯板）
 ```
 
 ---
