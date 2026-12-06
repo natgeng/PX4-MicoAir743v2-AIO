@@ -22,7 +22,7 @@
 | 分支 | 内容 | 状态 |
 |---|---|---|
 | [`fix/bdshot-micoair743v2-aio`](https://github.com/natgeng/PX4-MicoAir743v2-AIO/tree/fix/bdshot-micoair743v2-aio) | 双向 DShot 修复 —— 让本板的 RPM 遥测能用 | 可用 |
-| [`feat/flip-recovery`](https://github.com/natgeng/PX4-MicoAir743v2-AIO/tree/feat/flip-recovery) | 侧翻 / 倒扣自动翻正 —— 新增一个飞行模式 | 模式/算法/电调换向已验证，驱动时序待接入 |
+| [`feat/flip-recovery`](https://github.com/natgeng/PX4-MicoAir743v2-AIO/tree/feat/flip-recovery) | 侧翻 / 倒扣自动翻正 —— 新增一个飞行模式（**仅上位机触发**） | 模式/算法/电调换向已验证，驱动时序待接入 |
 | [`feat/led-panel`](https://github.com/natgeng/PX4-MicoAir743v2-AIO/tree/feat/led-panel) | 外接状态灯板 —— TX8 驱动 CH32V003 七灯板，双拨杆组合（主杆选类别：常亮 / 灯语 / 警灯，副杆选种类） | 灯板已实机验证，PX4 侧待编译 |
 
 各分支独立编译，都**已包含** `bdshot` 修复。
@@ -31,8 +31,35 @@
 v1.17.0
   └── fix/bdshot-micoair743v2-aio   （双向 DShot 修复）
         ├── feat/flip-recovery      （+ 侧翻自动纠正）
-        └── feat/led-panel          （+ 外接状态灯板）
+        └── feat/led-panel          （+ 外接状态灯板，等于 flip-recovery + 灯板）
 ```
+
+---
+
+# ⚠️ 2026-12-06 安全加固（两个功能分支都已包含）
+
+| 改动 | 说明 |
+|---|---|
+| **空中禁止切入翻正模式** | 原来 `mode_req_prevent_arming` 只拦解锁、不拦模式切换，空中切过去 = 定油门 + 无姿态控制且不自愈。现在 `UserModeIntention::change()` 在 armed 时无条件拒绝 |
+| **翻正只由上位机触发** | 删除 `COM_FLTMODE<n> = 17` 映射、模式要求里的 `manual_control`、`FLIP_RC_CONFIRM` 参数与油门杆检查；遥控拨杆不可能误触发，无遥控器也能翻正 |
+| **任意模式可用遥控上锁（默认）** | `COM_DISARM_MAN` 默认 2：Position / Offboard 空中也能用**遥控解锁开关**停桨（摇杆手势仍禁止）。空中上锁会打 critical 日志 |
+| **翻正期间禁止改写电调** | 修掉"翻正结束解锁后电机反转"：翻正时拒绝方向 1/2、3D on/off、save 命令，也不做 3D 换算 |
+| **灯板不影响核心功能** | `LED_EN` 默认 0；`LED_SERIAL` 只接受 7（TX8）；串口 `O_NONBLOCK`，不会卡住工作队列 |
+
+### 飞控"自己上锁"的全部能力（除降落外）
+
+| 路径 | 触发 | 空中可否 |
+|---|---|---|
+| `kill_switch` | kill 开关/手势，`COM_KILL_DISARM`（默认 5 s）后 | 是（kill 置位那一刻桨就停） |
+| `lockdown` | throw launch / HITL | 是 |
+| `failsafe` → `Action::Disarm` | 见下 | 是 |
+| RC 开关 / 按钮 | `COM_DISARM_MAN`（默认 2） | **是（本轮默认放开）** |
+| MAVLink `ARM_DISARM` `param2=21196` / `commander disarm -f` | 强制 | 是（原有能力） |
+
+failsafe 选出 `Action::Disarm` 的来源：`NAV_DLL_ACT`（默认 0=Disabled，**别设成 Disarm**）、
+`COM_OBL_RC_ACT`（默认 0=Position，7=Disarm，飞 Offboard 时别设）、
+spoolup 窗口内的电池不健康 / 电调解锁失败、起飞早期窗口内的失效检测严重失效。
+本轮**没有**改动任何自动上锁的触发条件。
 
 ---
 
@@ -63,10 +90,11 @@ make micoair_h743-v2_default
 ### 2. 参数
 
 ```
-param set FLIP_EN 1            # 总开关，0 = 拨进模式也不转桨
-param set COM_FLTMODE5 17      # 把第 5 档模式开关映射成 Flip Recovery
+param set FLIP_EN 1            # 总开关，0 = 上位机切进模式也不转桨
 param save
 ```
+
+> 翻正模式**不能**通过 `COM_FLTMODE<n>` 映射到遥控档位（17 已从枚举删除），只能上位机触发。
 
 | 参数 | 默认 | 作用 |
 |---|---|---|
@@ -78,42 +106,24 @@ param save
 | `FLIP_ENTRY_ANG` | 75 | 超过这个倾角才出力 |
 | `FLIP_STOP_ANG` | 60 | 低于这个倾角收油，交给重力 |
 | `FLIP_EXIT_MODE` | 2 | 翻完自动切回的模式（2 = Position） |
-| `FLIP_RC_CONFIRM` | 0 | 0 = 免二次确认；1–6 = 还要对应 aux 通道在高位 |
 | `FLIP_SLEW` / `FLIP_TIME` | 0.50 / 3.0 | 油门上升率 / 总出力上限 |
 | `FLIP_MIN_PROG` / `FLIP_PROG_T` | 3.0 / 0.80 | 进度检查阈值 / 起始时间 |
 
+> `FLIP_RC_CONFIRM` 已随遥控路径删除。
+
 ### 3. 触发
 
-四种方式，最终都落到 `vehicle_status.nav_state = 16`。
+**只支持上位机。** `COM_FLTMODE<n>` 不再接受 17，模式要求里也不再需要 `manual_control`，
+模块不订阅任何遥控通道 —— 遥控拨杆不可能误触发，没有遥控器也能翻正。
+所有方式最终都落到 `vehicle_status.nav_state = 16`。
 
-#### A. QGC 参数页（不用写代码）
+#### A. QGC / MAVLink
 
-1. QGC 左侧 **齿轮 -> Parameters**，搜索 `COM_FLTMODE`
-2. 把 `COM_FLTMODE5` 设成 **Flip Recovery**，点 Save
-3. 有遥控就拨到第 5 档；没遥控就走 **MAVLink Console** 输入 `commander mode flip`
+QGC -> **MAVLink Console**（部分版本在 "Analyze Tools" 下）-> `commander mode flip`。
 
-> 下拉里能出现 "Flip Recovery"，是因为固件在 `commander/module.yaml` 里把这个枚举描述成
-> `17: Flip Recovery`。
->
-> **QGC 的 "Flight Modes" 页面里没有这个模式** —— 那个页面的列表是 QGC 硬编码的，
-> 必须走 **Parameters** 页面。
+或发标准 `MAV_CMD_DO_SET_MODE`（`command = 176`）：`param1 = 1`、`param2 = 12`。
 
-#### B. 遥控器拨杆
-
-先在 QGC -> **Vehicle Setup -> Radio** 完成遥控器和开关校准，然后：
-
-| 开关位置 | 对应参数 |
-|---|---|
-| 第 1 档 | `COM_FLTMODE1` |
-| 第 2 档 | `COM_FLTMODE2` |
-| ... | ... |
-| 第 6 档 | `COM_FLTMODE6` |
-
-把想用的那一档设成 **Flip Recovery**，拨过去即可；拨回任意其它档立即收油。
-
-可选二次确认（防误碰）：`FLIP_RC_CONFIRM = 6` 要求 aux6 通道同时在高位。
-
-#### C. ROS2 话题（和发降落一样简单）
+#### B. ROS2 话题（和发降落一样简单）
 
 ```python
 from px4_msgs.msg import VehicleCommand
@@ -131,7 +141,7 @@ self.cmd_pub.publish(cmd)
 对比发降落只差一行：那边是 `cmd.command = VehicleCommand.VEHICLE_CMD_NAV_LAND`。
 `10071` 直接给 `nav_state` 数值，不用换算 `custom_mode` 位域。
 
-#### D. 板载命令行
+#### C. 板载命令行
 
 ```
 commander mode flip
@@ -165,22 +175,27 @@ listener flip_recovery_status       # 执行结果、时长、失败原因
 flip_recovery status                # 全部内部状态
 ```
 
-退出：拨杆拨回 / 在 QGC 切到其它模式 / 翻完自动切回 `FLIP_EXIT_MODE` / `FLIP_EN=0`。
+退出：上位机切到其它模式 / 翻完自动切回 `FLIP_EXIT_MODE` / `FLIP_EN=0`。
+（遥控拨杆已无法进入本模式。）
 
 ### 6. 安全约束（已内置）
 
 | 约束 | 实现 |
 |---|---|
 | 该模式下禁止解锁 | `mode_req_prevent_arming` |
-| 只在未解锁 + 已落地时出力 | 模块内 `_safe` 判定 |
+| **空中禁止切入本模式** | `UserModeIntention::change()` 在 armed 时无条件拒绝 |
+| 只在未解锁 + 已落地时出力 | 模块内 `_safe` 判定；armed 时立即请求退出模式 |
 | 出力超时 | `FLIP_TIME`，默认 3 s |
 | 方向配反自动停 | 0.8 s 内倾角没减小就 `Failed` |
 | 失败后必须退出模式才能重试 | `_rearm_needed` |
+| **翻正期间禁止改写电调方向 / 3D / 存盘** | `DShot::isPersistentCommand()` 四层拦截 |
 
 ### 7. 当前限制
 
 - **桨能转，但方向只有出厂方向** —— DShot 反向的命令通路已验证（见下），
   但驱动层的「停机 → 发方向命令 → 再给油门」时序还没接进 `DShot.cpp`。
+  现有 `dshot reverse/normal/3d_on/3d_off/save` 是**永久改写电调**，不是运行时换向；
+  翻正期间这些命令一律被拒绝，所以翻正不会留下任何电调状态。
 - 只支持 Quad-X（`CA_ROTOR_COUNT = 4`）。
 
 ### 8. 电调换向：已实测确认（2026-11-19）
