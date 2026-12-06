@@ -387,13 +387,24 @@ bool DShot::updateOutputs(uint16_t outputs[MAX_ACTUATORS],
 
 	int telemetry_index = 0;
 
+	// 翻正接管期间：既不发任何 DShot 命令，也不做 3D 换算。
+	// 3D 换算会把油门映射到 1049..2047（反转区间），翻正时未解锁，一旦被应用，
+	// 空闲通道上的残留命令就可能把电调写反；命令本身也只在 disarmed 值上发送。
+	const bool recovery = _recovery_active;
+
+	if (recovery && _current_command.valid()) {
+		// 兜底：翻正期间不允许任何命令处于排队状态。
+		// 否则计数不递减，等翻正结束它会"复活"并被发出去。
+		_current_command.clear();
+	}
+
 	for (int i = 0; i < (int)num_outputs; i++) {
 
 		uint16_t output = outputs[i];
 
 		if (output == DSHOT_DISARM_VALUE) {
 
-			if (_current_command.valid() && (_current_command.motor_mask & (1 << i))) {
+			if (!recovery && _current_command.valid() && (_current_command.motor_mask & (1 << i))) {
 				up_dshot_motor_command(i, _current_command.command, true);
 
 			} else {
@@ -402,7 +413,7 @@ bool DShot::updateOutputs(uint16_t outputs[MAX_ACTUATORS],
 
 		} else {
 
-			if (_param_dshot_3d_enable.get() || (_reversible_outputs & (1u << i))) {
+			if (!recovery && (_param_dshot_3d_enable.get() || (_reversible_outputs & (1u << i)))) {
 				output = convert_output_to_3d_scaling(output);
 			}
 
@@ -414,7 +425,7 @@ bool DShot::updateOutputs(uint16_t outputs[MAX_ACTUATORS],
 	}
 
 	// Decrement the command counter
-	if (_current_command.valid()) {
+	if (!recovery && _current_command.valid()) {
 		--_current_command.num_repetitions;
 
 		// Queue a save command after the burst if save has been requested
@@ -521,8 +532,15 @@ void DShot::Run()
 		Command *new_command = _new_command.load();
 
 		if (new_command) {
-			_current_command = *new_command;
-			_new_command.store(nullptr);
+			if (_recovery_active && isPersistentCommand(new_command->command)) {
+				// 翻正期间拒绝改写电调方向/3D/存盘，否则翻正结束解锁后电机会反着转
+				PX4_ERR("DShot command %d rejected: flip recovery is active", (int)new_command->command);
+
+			} else {
+				_current_command = *new_command;
+			}
+
+			_new_command.store(nullptr);   // 必须清，否则 CLI 那边会一直等到 2 s 超时
 		}
 	}
 
@@ -550,6 +568,7 @@ void DShot::handle_flip_recovery()
 	if (!updated) {
 		if (_mixing_output.recoveryActive() && hrt_elapsed_time(&_last_flip_recovery) > 200_ms) {
 			_mixing_output.setRecoveryOutputs(false, nullptr);
+			_recovery_active = false;
 		}
 
 		return;
@@ -571,6 +590,19 @@ void DShot::handle_flip_recovery()
 			outputs[i] = (control > 0.f) ? control : -control;
 		}
 	}
+
+	if (drive && !_recovery_active) {
+		// 进入翻正：把任何排队中的 DShot 命令作废。
+		// 翻正期间未解锁，空闲通道输出的是 disarmed 值，而 DShot 命令恰好只在
+		// disarmed 值上发送 —— 不清掉的话，一条残留的 reverse/3d/save 会直接写进电调。
+		if (_current_command.valid()) {
+			PX4_WARN("dropping pending DShot command %d: flip recovery took over",
+				 (int)_current_command.command);
+			_current_command.clear();
+		}
+	}
+
+	_recovery_active = drive;
 
 	_mixing_output.setRecoveryOutputs(drive, outputs);
 }
@@ -635,6 +667,13 @@ void DShot::handle_vehicle_commands()
 
 				if (_current_command.command == dshot_command_t::DShot_cmd_motor_stop) {
 					PX4_WARN("unknown command: %i", type);
+
+				} else if (_recovery_active && isPersistentCommand(_current_command.command)) {
+					// 翻正期间不允许通过 MAVLink 改写电调方向 / 3D / 存盘：
+					// 这条命令会带 save=true，写进电调 Flash 后翻正结束解锁就会反转。
+					PX4_ERR("DShot command type %i rejected: flip recovery is active", type);
+					_current_command.clear();
+					command_ack.result = vehicle_command_ack_s::VEHICLE_CMD_RESULT_TEMPORARILY_REJECTED;
 
 				} else {
 					command_ack.result = vehicle_command_ack_s::VEHICLE_CMD_RESULT_ACCEPTED;

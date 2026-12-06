@@ -51,6 +51,19 @@ bool UserModeIntention::change(uint8_t user_intended_nav_state, ModeChangeSource
 		user_intended_nav_state = _handler->getReplacedModeIfAny(user_intended_nav_state);
 	}
 
+	// 空中绝不允许切入「仅限地面」的模式。
+	//
+	// flip recovery 在 control_mode 里不置任何控制 flag，control_allocator 会因此停止发布
+	// actuator_motors，而 mixer 的 FunctionMotors::value() 不检查数据新鲜度 -> 沿用最后一帧
+	// 油门继续输出。空中拨到这个模式 = 定油门 + 无姿态控制，必须在这里拦死。
+	//
+	// 注意：不能用 mode_req_prevent_arming 判断。RTL / Land / Orbit / Precision Landing /
+	// Follow Target 也带这个标志，但它们在空中必须允许切换。这里只针对 flip recovery 单独拦，
+	// 并且不受 force 影响（force 目前只用于 AUTO_LAND）。
+	if (isArmed() && user_intended_nav_state == vehicle_status_s::NAVIGATION_STATE_FLIP_RECOVERY) {
+		return false;
+	}
+
 	// Always allow mode change while disarmed
 	bool always_allow = force || !isArmed();
 	bool allow_change = true;

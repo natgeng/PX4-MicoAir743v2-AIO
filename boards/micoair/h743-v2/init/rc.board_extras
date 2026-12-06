@@ -7,12 +7,14 @@
 # atxxxx start -s
 
 # 倾角翻正：模块常驻（20ms 周期，开销可忽略）。
+# 只由上位机触发（vehicle_command / MAVLink / ROS / commander mode flip），
+# 遥控器无法进入该模式，也不会读任何遥控通道。
 # 是否真出力由 FLIP_EN 和 FLIP_RECOVERY 模式共同决定：
-#   FLIP_EN=0        -> 拨进模式也不转桨，只报状态
-#   FLIP_EN=1 + 模式 -> 按倾角自动翻正
+#   FLIP_EN=0        -> 上位机切进模式也不转桨，只报状态
+#   FLIP_EN=1 + 模式 -> 按倾角自动翻正（仅未解锁时）
 flip_recovery start
 
-# 状态灯板：模块常驻但默认不占串口（LED_EN=0 时直接 return）。
-# TX8 口默认被 MAVLink 实例 2（MAV_2_CONFIG=104）占用，
-# 要用灯板必须先把 MAV_2_CONFIG 设为 0，否则模块会报 open 失败。
+# 状态灯板：默认 LED_EN=0，模块直接 return，不碰任何串口。
+# 要用灯板必须：MAV_2_CONFIG=0（把 TX8 让出来）+ LED_EN=1。
+# LED_SERIAL 只接受 7（TX8/UART8），填其它值会被拒绝，避免抢走 TELEM/GPS 口。
 led_panel start

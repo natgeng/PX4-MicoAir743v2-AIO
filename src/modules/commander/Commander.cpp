@@ -645,17 +645,27 @@ transition_result_t Commander::disarm(arm_disarm_reason_t calling_reason, bool f
 		return TRANSITION_NOT_CHANGED;
 	}
 
+	const bool landed = (_vehicle_land_detected.landed || _vehicle_land_detected.maybe_landed
+			     || is_ground_vehicle(_vehicle_status));
+
 	if (!forced) {
-		const bool landed = (_vehicle_land_detected.landed || _vehicle_land_detected.maybe_landed
-				     || is_ground_vehicle(_vehicle_status));
 		const bool mc_manual_thrust_mode = _vehicle_status.vehicle_type == vehicle_status_s::VEHICLE_TYPE_ROTARY_WING
 						   && _vehicle_control_mode.flag_control_manual_enabled
 						   && !_vehicle_control_mode.flag_control_climb_rate_enabled;
 		const bool commanded_by_rc = (calling_reason == arm_disarm_reason_t::stick_gesture)
 					     || (calling_reason == arm_disarm_reason_t::rc_switch)
 					     || (calling_reason == arm_disarm_reason_t::rc_button);
+		// COM_DISARM_MAN = 2：允许在空中用遥控开关/按钮上锁，不限模式。
+		// 故意不包含 stick_gesture —— Position/Offboard 下打满偏航 + 油门到底是常见动作，
+		// 误触发会直接停桨掉下来。要放开摇杆手势的话把 stick_gesture 加进这个条件即可。
+		const bool commanded_by_rc_switch = (calling_reason == arm_disarm_reason_t::rc_switch)
+						   || (calling_reason == arm_disarm_reason_t::rc_button);
+		const int32_t disarm_man = _param_com_disarm_man.get();
 
-		if (!landed && !(mc_manual_thrust_mode && commanded_by_rc && _param_com_disarm_man.get())) {
+		const bool allow_in_manual = mc_manual_thrust_mode && commanded_by_rc && (disarm_man == 1);
+		const bool allow_in_any_mode = commanded_by_rc_switch && (disarm_man == 2);
+
+		if (!landed && !(allow_in_manual || allow_in_any_mode)) {
 			if (calling_reason != arm_disarm_reason_t::stick_gesture) {
 				mavlink_log_critical(&_mavlink_log_pub, "Disarming denied: not landed\t");
 				events::send(events::ID("commander_disarm_denied_not_landed"),
@@ -665,6 +675,15 @@ transition_result_t Commander::disarm(arm_disarm_reason_t calling_reason, bool f
 
 			return TRANSITION_DENIED;
 		}
+	}
+
+	// 空中上锁（遥控开关、强制解锁、kill、failsafe 都算）必须留一条 critical 记录：
+	// 桨会立刻停，飞机一定掉下来，事后看日志要能一眼找到是谁在什么时候锁的。
+	if (!landed) {
+		mavlink_log_critical(&_mavlink_log_pub, "Disarmed in flight by %s\t", arm_disarm_reason_str(calling_reason));
+		events::send<events::px4::enums::arm_disarm_reason_t>(events::ID("commander_disarmed_in_flight"),
+		{events::Log::Critical, events::LogInternal::Warning},
+		"Disarmed in flight by {1}", calling_reason);
 	}
 
 	_vehicle_status.armed_time = 0;
