@@ -11,3 +11,8 @@
 #   FLIP_EN=0        -> 拨进模式也不转桨，只报状态
 #   FLIP_EN=1 + 模式 -> 按倾角自动翻正
 flip_recovery start
+
+# 状态灯板：模块常驻但默认不占串口（LED_EN=0 时直接 return）。
+# TX8 口默认被 MAVLink 实例 2（MAV_2_CONFIG=104）占用，
+# 要用灯板必须先把 MAV_2_CONFIG 设为 0，否则模块会报 open 失败。
+led_panel start

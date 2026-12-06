@@ -268,6 +268,7 @@ commander mode flip
 |---|---|
 | [`docs/flip-recovery/README.md`](docs/flip-recovery/README.md) | 完整实现说明：架构、数据流、算法推导、逐文件改动、调试流程 |
 | [`docs/flip-recovery/TEST-REPORT.md`](docs/flip-recovery/TEST-REPORT.md) | 电调换向能力实测报告：测量方法、四路数据、未验证项 |
+| [`docs/led-panel/README.md`](docs/led-panel/README.md) | 状态灯板（TX8 + CH32V003）：接线、参数、拨杆配置、灯语、串口协议 |
 | [`docs/flip-recovery/IMPLEMENTATION.md`](docs/flip-recovery/IMPLEMENTATION.md) | 演进记录（每次设计变更与纠错） |
 
 ---

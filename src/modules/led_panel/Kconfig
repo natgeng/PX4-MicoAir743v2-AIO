@@ -1,0 +1,8 @@
+menuconfig MODULES_LED_PANEL
+	bool "led_panel"
+	default n
+	---help---
+		Enable the status LED panel driver (CH32V003 light board on TX8/UART8).
+
+		PX4 only sends mode and status changes; the breathing, sweeps and blink
+		language run locally on the MCU, so the link is not timing critical.
