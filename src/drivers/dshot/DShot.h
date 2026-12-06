@@ -140,10 +140,24 @@ private:
 	void handle_vehicle_commands();
 	void handle_flip_recovery();
 
+	// 会改写电调内部状态（方向 / 3D / 存盘）的命令。翻正期间一律拒绝：
+	// 这些命令只在该路输出为 DSHOT_DISARM_VALUE 时才发得出去，而翻正时未解锁，
+	// 空闲的那几路正好是 disarmed 值，一旦发出去并 save，电调方向就被永久写反，
+	// 等翻正结束解锁后电机就会反着转。
+	static bool isPersistentCommand(dshot_command_t command)
+	{
+		return command == DShot_cmd_spin_direction_1
+		       || command == DShot_cmd_spin_direction_2
+		       || command == DShot_cmd_3d_mode_on
+		       || command == DShot_cmd_3d_mode_off
+		       || command == DShot_cmd_save_settings;
+	}
+
 	uint16_t convert_output_to_3d_scaling(uint16_t output);
 
 	MixingOutput _mixing_output{PARAM_PREFIX, DIRECT_PWM_OUTPUT_CHANNELS, *this, MixingOutput::SchedulingPolicy::Auto, false, false};
 	uint32_t _reversible_outputs{};
+	bool _recovery_active{false};   // flip recovery 正在接管输出
 
 	DShotTelemetry *_telemetry{nullptr};
 

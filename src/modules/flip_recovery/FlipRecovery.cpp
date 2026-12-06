@@ -53,20 +53,6 @@ void FlipRecovery::updateLayout()
 	_layout.valid = true;
 }
 
-// FLIP_RC_CONFIRM = 1..6 时返回对应 aux 通道值，0 返回 NAN
-float FlipRecovery::auxInput() const
-{
-	switch (_param_rc_confirm.get()) {
-	case 1: return _manual.aux1;
-	case 2: return _manual.aux2;
-	case 3: return _manual.aux3;
-	case 4: return _manual.aux4;
-	case 5: return _manual.aux5;
-	case 6: return _manual.aux6;
-	default: return NAN;
-	}
-}
-
 // COM_FLTMODE 的枚举编号 -> PX4 custom mode。只覆盖地面翻正可能用到的几个模式
 static bool modeFromParam(int32_t value, uint8_t &main_mode, uint8_t &sub_mode)
 {
@@ -101,7 +87,6 @@ void FlipRecovery::Run()
 		updateLayout();
 	}
 
-	_manual_sub.update(&_manual);
 	_attitude_sub.update(&_attitude);
 	_angular_velocity_sub.update(&_angular_velocity);
 	_status_sub.update(&_status);
@@ -131,26 +116,10 @@ void FlipRecovery::Run()
 		_tilt = NAN;
 	}
 
-	_rc_ready = _manual.valid && fresh(now, _manual.timestamp_sample, 1_s);
-
-	// 可选二次确认：FLIP_RC_CONFIRM = 1..6 时必须把对应 aux 通道打到高位
-	bool confirm_ok = true;
-
-	if (_param_rc_confirm.get() > 0) {
-		const float aux = auxInput();
-		confirm_ok = _rc_ready && PX4_ISFINITE(aux) && aux > 0.5f;
-	}
-
-	// 有遥控在线时要求油门摇杆放到最低，避免用户一边推油门一边翻正
-	bool throttle_ok = true;
-
-	if (_rc_ready && PX4_ISFINITE(_manual.throttle)) {
-		throttle_ok = _manual.throttle < -0.8f;
-	}
-
 	// ---------- 安全门限（任一不满足立即停） ----------
 	// 注意：这里不看 failsafe —— 纯上位机触发时可能没有遥控，failsafe 会一直亮，
 	// 但未解锁就飞不起来，安全性由 armed 状态保证。
+	// 遥控相关条件（aux 二次确认、油门杆最低）已随遥控触发路径一起移除。
 	_safe = _attitude_valid
 		&& _gyro_valid
 		&& _layout.valid
@@ -159,9 +128,7 @@ void FlipRecovery::Run()
 		&& !_armed.armed && !_armed.kill && !_armed.lockdown && !_armed.termination
 		&& !_armed.in_esc_calibration_mode
 		&& fresh(now, _status.timestamp, 2_s)
-		&& _status.arming_state != vehicle_status_s::ARMING_STATE_ARMED
-		&& confirm_ok
-		&& throttle_ok;
+		&& _status.arming_state != vehicle_status_s::ARMING_STATE_ARMED;
 
 	// 姿态被外部重置（重定位/切换估计器）时，放弃本次会话
 	if (_planner.state() != flip_recovery::FlipPlanner::State::Idle
@@ -274,6 +241,16 @@ void FlipRecovery::Run()
 		}
 	}
 
+	// 兜底：只要发现已解锁却还停在本模式，立刻请求退出，绝不出力。
+	// 正常路径下 commander 已经拒绝空中切入（UserModeIntention），这里防的是异常路径：
+	// 强制解锁（MAVLink param2=21196）、failsafe 把 nav_state 改写、参数被改坏等。
+	// 注意放在 Done/Failed 判断之前：armed 时 _safe=false，规划器只会停在 Idle，
+	// 永远不会走到 Done/Failed，那条自动退出逻辑就永远不会触发。
+	if (_mode_active && !_exit_requested && fresh(now, _armed.timestamp, 2_s) && _armed.armed) {
+		PX4_ERR("flip recovery refused: vehicle is armed, leaving mode");
+		requestExitMode();
+	}
+
 	// 翻正结束（成功或失败）且仍停留在该模式 -> 自动切回 FLIP_EXIT_MODE
 	if (_mode_active && !_exit_requested
 	    && (_planner.state() == flip_recovery::FlipPlanner::State::Done
@@ -383,9 +360,8 @@ int FlipRecovery::print_status()
 		 (double)_param_slew.get(), (double)_param_time.get());
 	PX4_INFO("masks: fwd 0x%02x, rev 0x%02x, zone %u", _plan.fwd_mask, _plan.rev_mask,
 		 static_cast<unsigned>(_plan.zone));
-	PX4_INFO("safety: %s, RC confirm: ch %" PRId32 " %s, layout: %s",
-		 _safe ? "OK" : "BLOCKED", _param_rc_confirm.get(), _rc_ready ? "ready" : "no RC",
-		 _layout.valid ? "4 rotors" : "unsupported");
+	PX4_INFO("safety: %s, layout: %s (trigger: companion computer only, no RC path)",
+		 _safe ? "OK" : "BLOCKED", _layout.valid ? "4 rotors" : "unsupported");
 	PX4_INFO("exit mode param: %" PRId32, _param_exit_mode.get());
 
 	if (_layout.valid) {
@@ -422,12 +398,19 @@ int FlipRecovery::print_usage(const char *reason)
 Tilt flip recovery for quad-X (60-180 deg), driven by a dedicated flight mode.
 
 This module does nothing on its own: it only becomes active while
-vehicle_status.nav_state == NAVIGATION_STATE_FLIP_RECOVERY. That mode can be
-entered from three places, all of which end up in the same nav_state:
+vehicle_status.nav_state == NAVIGATION_STATE_FLIP_RECOVERY. That mode is
+entered from the companion computer only, all of which end up in the same
+nav_state:
 
-  - RC switch: set a mode slot to "Flip Recovery" (COM_FLTMODE<n> = 17)
+  - uORB:      vehicle_command VEHICLE_CMD_DO_SET_MODE, param1=1,
+               param2=PX4_CUSTOM_MAIN_MODE_FLIP_RECOVERY (12)
   - MAVLink:   SET_MODE / MAV_CMD_DO_SET_MODE with custom main mode 12
+  - ROS:       VEHICLE_CMD_SET_NAV_STATE with param1 = 16
   - Console:   commander mode flip
+
+There is deliberately no RC path: COM_FLTMODE<n> no longer accepts 17 and the
+mode does not require manual control, so a transmitter cannot trigger it and
+no RC channel is read.
 
 Once active it uses the attitude quaternion to find the two lowest motors,
 which define the roll axis (the edge resting on the ground). The high pair has
@@ -442,9 +425,10 @@ it only lifts slightly to unload the contact and reduce friction.
 FLIP_THR_HIGH / FLIP_THR_LOW set the two groups independently; FLIP_LOW_MODE
 can force the low pair normal/reversed or turn it off for bench comparison.
 
-The mode can never be armed (mode_req_prevent_arming), so this always runs on
-the ground with the vehicle disarmed. When the recovery is done or has failed
-the module sends VEHICLE_CMD_DO_SET_MODE to return to FLIP_EXIT_MODE.
+The mode can never be armed (mode_req_prevent_arming) and cannot be entered
+while armed, so this always runs on the ground with the vehicle disarmed. When
+the recovery is done or has failed the module sends VEHICLE_CMD_DO_SET_MODE to
+return to FLIP_EXIT_MODE.
 
 Requires an output backend that can reverse motor direction (DShot command
 20/21 or 3D throttle). FLIP_OUT_DIRECT=1 publishes actuator_motors directly for

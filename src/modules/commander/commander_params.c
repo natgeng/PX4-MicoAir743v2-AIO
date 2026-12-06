@@ -267,17 +267,29 @@ PARAM_DEFINE_INT32(COM_ARM_WO_GPS, 1);
 PARAM_DEFINE_INT32(COM_ARM_SWISBTN, 0);
 
 /**
- * Allow disarming via switch/stick/button on multicopters in manual thrust modes
+ * Allow disarming via switch/stick/button on multicopters while not landed
  *
  * 0: Disallow disarming when not landed
  * 1: Allow disarming in multicopter flight in modes where
- * the thrust is directly controlled by thr throttle stick
+ * the thrust is directly controlled by the throttle stick
  * e.g. Stabilized, Acro
+ * 2: Allow disarming in multicopter flight in any mode, but only via an RC
+ * arm switch or RC button (the stick gesture stays blocked, because holding
+ * full yaw with the throttle at minimum is a common in-flight action and
+ * would stop the motors by accident).
+ *
+ * Default is 2: losing control in Position or Offboard must be stoppable from
+ * the transmitter, not only from the kill switch.
+ *
+ * WARNING: with 2 the motors stop immediately when the arm switch is flipped
+ * in flight, so the vehicle drops. That is the intended emergency behaviour.
  *
  * @group Commander
- * @boolean
+ * @value 0 Disallow disarming when not landed
+ * @value 1 Allow in manual thrust modes (Stabilized, Acro)
+ * @value 2 Allow in any mode via RC switch/button only
  */
-PARAM_DEFINE_INT32(COM_DISARM_MAN, 1);
+PARAM_DEFINE_INT32(COM_DISARM_MAN, 2);
 
 /**
  * Battery failsafe mode

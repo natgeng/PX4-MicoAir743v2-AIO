@@ -1,17 +1,21 @@
 /****************************************************************************
  * flip_recovery —— 倾角翻正（75°~180°）
  *
- * 触发方式（v2，模式驱动）：
- *   1) 遥控器拨杆：把某个模式槽位 COM_FLTMODE<n> 设为 "Flip Recovery"（值 17）
- *   2) 上位机话题：vehicle_command 发 VEHICLE_CMD_DO_SET_MODE
+ * 触发方式（v3，只保留上位机）：
+ *   1) 上位机话题：vehicle_command 发 VEHICLE_CMD_DO_SET_MODE
  *      (param1=1, param2=PX4_CUSTOM_MAIN_MODE_FLIP_RECOVERY=12)
- *   3) 上位机 MAVLink：SET_MODE / MAV_CMD_DO_SET_MODE（与 2 同一条链路）
+ *   2) 上位机 MAVLink：SET_MODE / MAV_CMD_DO_SET_MODE（与 1 同一条链路）
+ *   3) 上位机 ROS：VEHICLE_CMD_SET_NAV_STATE，param1 = NAVIGATION_STATE_FLIP_RECOVERY(16)
  *   4) 命令行：commander mode flip
  *   四条路径最终都落到 vehicle_status.nav_state == NAVIGATION_STATE_FLIP_RECOVERY，
  *   本模块只订阅 vehicle_status，不关心是谁切的。
  *
+ *   遥控器路径已彻底移除：COM_FLTMODE<n> 不再接受 17，模式要求里也不再需要
+ *   manual_control，因此没有遥控器也能翻正，遥控拨杆也不可能误触发。
+ *
  * 安全模型：
- *   - 只允许未解锁（disarmed）时出力；一旦 armed 立即停
+ *   - 只允许未解锁（disarmed）时出力；一旦 armed 立即停并请求退出模式
+ *   - 空中禁止切入本模式（UserModeIntention 层拦截）
  *   - 进入该模式本身禁止解锁（mode_req_prevent_arming）
  *   - 任何安全条件丢失立即停止，且必须退出再进入模式才能重试
  *   - 完成后自动切回 FLIP_EXIT_MODE
@@ -28,7 +32,6 @@
 #include <uORB/topics/actuator_motors.h>
 #include <uORB/topics/flip_recovery_control.h>
 #include <uORB/topics/flip_recovery_status.h>
-#include <uORB/topics/manual_control_setpoint.h>
 #include <uORB/topics/parameter_update.h>
 #include <uORB/topics/vehicle_angular_velocity.h>
 #include <uORB/topics/vehicle_attitude.h>
@@ -55,7 +58,6 @@ private:
 	void publishControl(const flip_recovery::Plan &plan, bool dry_run);
 	void publishStatus(const flip_recovery::Plan &plan);
 	void requestExitMode();
-	float auxInput() const;
 
 	static bool fresh(hrt_abstime now, hrt_abstime timestamp, hrt_abstime timeout)
 	{
@@ -63,7 +65,6 @@ private:
 	}
 
 	uORB::SubscriptionInterval _parameter_update_sub{ORB_ID(parameter_update), 1_s};
-	uORB::Subscription _manual_sub{ORB_ID(manual_control_setpoint)};
 	uORB::Subscription _attitude_sub{ORB_ID(vehicle_attitude)};
 	uORB::Subscription _angular_velocity_sub{ORB_ID(vehicle_angular_velocity)};
 	uORB::Subscription _status_sub{ORB_ID(vehicle_status)};
@@ -75,7 +76,6 @@ private:
 	uORB::Publication<actuator_motors_s> _motors_pub{ORB_ID(actuator_motors)};
 	uORB::Publication<vehicle_command_s> _command_pub{ORB_ID(vehicle_command)};
 
-	manual_control_setpoint_s _manual{};
 	vehicle_attitude_s _attitude{};
 	vehicle_angular_velocity_s _angular_velocity{};
 	vehicle_status_s _status{};
@@ -89,7 +89,6 @@ private:
 	bool _mode_active{false};      // nav_state == FLIP_RECOVERY
 	bool _attitude_valid{false};
 	bool _gyro_valid{false};
-	bool _rc_ready{false};
 	bool _safe{false};
 	bool _exit_requested{false};   // Done/Failed 后已发过切回命令
 	float _tilt{NAN};
@@ -103,7 +102,6 @@ private:
 
 	DEFINE_PARAMETERS(
 		(ParamBool<px4::params::FLIP_EN>)         _param_en,
-		(ParamInt<px4::params::FLIP_RC_CONFIRM>)  _param_rc_confirm,
 		(ParamInt<px4::params::FLIP_EXIT_MODE>)   _param_exit_mode,
 		(ParamInt<px4::params::FLIP_MODE>)        _param_mode,
 		(ParamFloat<px4::params::FLIP_ENTRY_ANG>) _param_entry_ang,
