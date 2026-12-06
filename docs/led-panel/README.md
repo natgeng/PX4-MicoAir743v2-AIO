@@ -25,8 +25,8 @@ PC1 本身还是 **FT（5 V 耐受）** 引脚。
 
 | 参数 | 默认 | 说明 |
 |---|---|---|
-| `LED_EN` | 1 | 总开关。置 0 会关闭串口，把 TX8 还给 MAVLink |
-| `LED_SERIAL` | **7** | 0..7 对应 `/dev/ttyS0..7`。TX8 = UART8 = **ttyS7** |
+| `LED_EN` | **0** | 总开关。**默认关闭**：灯板是附加功能，不装灯板时不应该去碰串口。置 0 会关闭串口，把 TX8 还给 MAVLink |
+| `LED_SERIAL` | **7** | **只接受 7**（TX8 = UART8 = ttyS7）。填其它值模块直接拒绝：那些口是 TELEM / GPS / RC，被灯板以 O_RDWR 占掉会让 MAVLink 或 GPS 起不来 |
 | `LED_CAT_CH` | 0 | **主拨杆**通道。0 = 不接（走 `LED_CAT`）；1..6 = aux1..aux6 |
 | `LED_CAT_HI` | **1** | 主拨杆**上** → 类别 1 常亮 |
 | `LED_CAT_MID` | **2** | 主拨杆**中** → 类别 2 灯语（显示无人机状态） |
@@ -128,8 +128,12 @@ TX8（UART8）出厂默认被 MAVLink 实例 2 占用（`rc.board_defaults` 里 
 param set MAV_2_CONFIG 0
 ```
 
-设完重启飞控（MAVLink 实例只在启动时按参数创建）。如果你还要用 TX8 跑 MAVLink，
-就改用别的串口给灯板（`LED_SERIAL` 改 0..6）。
+设完重启飞控（MAVLink 实例只在启动时按参数创建）。
+
+> **灯板只允许占用 TX8（`LED_SERIAL=7`）**。以前可以填 0..6 去抢 TELEM / GPS 口，
+> 那会让 MAVLink 或 GPS 直接起不来 —— 现在模块会拒绝打开并报错。
+> 串口用 `O_RDWR | O_NOCTTY | O_NONBLOCK` 打开：非阻塞保证一次 write 永远不会卡住
+> lp 工作队列，灯板出问题也不会拖垮飞控核心功能。
 
 ---
 

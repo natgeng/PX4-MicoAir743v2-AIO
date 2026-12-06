@@ -29,19 +29,24 @@
  *
  * 置 0 时模块关闭串口，把 TX8 还给 MAVLink（MAV_2_CONFIG）。
  *
+ * 默认 0：灯板是附加功能，不装灯板时不应该因为它去碰串口、刷错误日志。
+ * 要用灯板时：MAV_2_CONFIG=0（把 TX8 让出来）+ LED_EN=1。
+ *
  * @boolean
  * @group LED Panel
  */
-PARAM_DEFINE_INT32(LED_EN, 1);
+PARAM_DEFINE_INT32(LED_EN, 0);
 
 /**
  * 灯板串口
  *
- * 0..7 对应 /dev/ttyS0../dev/ttyS7。
- * 微空 v2-AIO-35A 的 TX8/RX8 是 UART8 = /dev/ttyS7。
+ * 只接受 7（/dev/ttyS7 = UART8 = 微空 v2-AIO-35A 的 TX8/RX8）。
+ * 填其它值模块会拒绝打开并报错：那些口是 TELEM / GPS / RC，
+ * 被灯板以 O_RDWR 占掉会让 MAVLink 或 GPS 起不来。
  *
  * @min 0
  * @max 7
+ * @value 7 TX8 / UART8 (only supported value)
  * @group LED Panel
  */
 PARAM_DEFINE_INT32(LED_SERIAL, 7);

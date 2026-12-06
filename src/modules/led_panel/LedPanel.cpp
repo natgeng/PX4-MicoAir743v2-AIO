@@ -29,6 +29,10 @@ static constexpr hrt_abstime kBootSelftestUs = 1700_ms;
 // 状态不变时的重发周期，必须小于灯板 3 s 的失联超时
 static constexpr hrt_abstime kHeartbeatUs   = 2_s;
 
+// 灯板唯一允许占用的串口：TX8 = UART8 = /dev/ttyS7。
+// 其它 ttyS* 是 TELEM / GPS / RC，灯板绝不能碰（见 openSerial）。
+static constexpr uint8_t kLedPanelSerialIndex = 7;
+
 LedPanel::LedPanel() :
 	ModuleParams(nullptr),
 	ScheduledWorkItem(MODULE_NAME, px4::wq_configurations::lp_default)
@@ -56,13 +60,26 @@ bool LedPanel::openSerial()
 {
 	const int32_t index = math::constrain(_param_serial.get(), static_cast<int32_t>(0), static_cast<int32_t>(7));
 
+	// 灯板只接在 TX8/UART8（/dev/ttyS7）上。其它口是 TELEM / GPS / RC，
+	// 绝不能被灯板以 O_RDWR 抢走 —— 那会让 MAVLink 或 GPS 直接起不来。
+	if (index != kLedPanelSerialIndex) {
+		if (!_open_warned) {
+			_open_warned = true;
+			PX4_ERR("LED_SERIAL=%" PRId32 " refused: the panel is wired to TX8 only (ttyS%" PRIu8 ")",
+				 _param_serial.get(), kLedPanelSerialIndex);
+		}
+
+		return false;
+	}
+
 	if (index != _serial_index) {
 		snprintf(_port, sizeof(_port), "/dev/ttyS%" PRId32, index);
 		_serial_index = static_cast<uint8_t>(index);
 	}
 
-	// 用 O_RDWR：NuttX 的部分串口驱动对只写打开不友好，而 UART8 的 RX 脚本来就在
-	_fd = ::open(_port, O_RDWR | O_NOCTTY);
+	// 用 O_RDWR：NuttX 的部分串口驱动对只写打开不友好，而 UART8 的 RX 脚本来就在。
+	// 加 O_NONBLOCK：灯板只是附加功能，绝不允许一次 write 卡住 lp 工作队列。
+	_fd = ::open(_port, O_RDWR | O_NOCTTY | O_NONBLOCK);
 
 	if (_fd < 0) {
 		const int err = errno;
