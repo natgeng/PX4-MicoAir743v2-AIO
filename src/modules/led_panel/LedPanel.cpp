@@ -6,7 +6,7 @@
  *      （主拨杆选类别，副拨杆选类别里的第几种，见 mapMode()）
  *   2. 在一般模式（mode 7）下判断子状态：启动 / 自检 / 可解锁 / 已解锁 / 错误位图
  *      并算出两个运行时标志：水平定位丢失、电量低于安全值
- *   3. 把状态打包成 7 字节以内的帧，从 TX8（UART8）发给 CH32V003
+ *   3. 把状态打包成最多 8 字节的帧，从 TX8（UART8）发给 CH32V003
  *   4. 状态不变时按 2 s 心跳重发，让灯板的 3 s 失联看门狗不至于误判
  ****************************************************************************/
 #include "LedPanel.hpp"
@@ -15,10 +15,12 @@
 #include <fcntl.h>
 #include <inttypes.h>
 #include <stdio.h>
+#include <sys/ioctl.h>
 #include <termios.h>
 #include <unistd.h>
 
-#include <mathlib/mathlib.h>
+#include <parameters/param.h>
+#include <px4_platform_common/defines.h>
 
 using namespace time_literals;
 
@@ -32,10 +34,14 @@ static constexpr hrt_abstime kHeartbeatUs   = 2_s;
 // 灯板唯一允许占用的串口：TX8 = UART8 = /dev/ttyS7。
 // 其它 ttyS* 是 TELEM / GPS / RC，灯板绝不能碰（见 openSerial）。
 static constexpr uint8_t kLedPanelSerialIndex = 7;
+static constexpr char kLedPanelPort[] = "/dev/ttyS7";
+static constexpr int32_t kTelem4PortConfig = 104;
 
 LedPanel::LedPanel() :
 	ModuleParams(nullptr),
-	ScheduledWorkItem(MODULE_NAME, px4::wq_configurations::lp_default)
+	ScheduledWorkItem(MODULE_NAME, px4::wq_configurations::lp_default),
+	// Other serial drivers are started from their boot-time parameters before rc.board_extras.
+	_serial_reserved_at_start(serialConfiguredForOtherDriver())
 {
 }
 
@@ -46,19 +52,42 @@ LedPanel::~LedPanel()
 
 void LedPanel::parametersUpdated()
 {
-	// 串口号或使能状态变了，重新开一次
-	const int32_t index = math::constrain(_param_serial.get(), static_cast<int32_t>(0), static_cast<int32_t>(7));
-
-	if (index != _serial_index) {
+	// 拒绝非法串口号及与其他驱动冲突的配置。
+	if (_fd >= 0 && (_param_serial.get() != kLedPanelSerialIndex || serialConfiguredForOtherDriver())) {
 		closeSerial();
-		_last_mode = 0xFF;
-		_last_status = 0xFF;
 	}
+}
+
+bool LedPanel::serialConfiguredForOtherDriver()
+{
+	// NuttX UART open() allows multiple readers/writers; it is not an ownership check.
+	// These are the port-selection parameters generated from the PX4 v1.17 serial configs.
+	static constexpr const char *port_params[] {
+		"MAV_0_CONFIG", "MAV_1_CONFIG", "MAV_2_CONFIG", "UXRCE_DDS_CFG",
+		"GPS_1_CONFIG", "GPS_2_CONFIG", "SEP_PORT1_CFG", "SEP_PORT2_CFG",
+		"RC_PORT_CONFIG", "RC_CRSF_PRT_CFG", "RC_SBUS_PRT_CFG", "RC_GHST_PRT_CFG", "RC_DSM_PRT_CFG",
+		"TEL_FRSKY_CONFIG", "TEL_HOTT_CONFIG", "ISBD_CONFIG", "DSHOT_TEL_CFG", "MSP_OSD_CONFIG",
+		"SENS_FTX_CFG", "MXS_SER_CFG", "UWB_PORT_CFG", "RBCLW_SER_CFG", "SENS_TFLOW_CFG",
+		"SENS_BAHRS_CFG", "SENS_VN_CFG", "SENS_SBG_CFG", "SENS_MS_CFG", "SENS_ILABS_CFG",
+		"SENS_LEDDAR1_CFG", "SENS_TFMINI_CFG", "SENS_ULAND_CFG", "SENS_SF0X_CFG",
+		"SENS_EN_SF45_CFG", "SENS_CM8JL65_CFG", "VERTIQ_IO_CFG"
+	};
+
+	for (const char *name : port_params) {
+		const param_t param = param_find_no_notification(name);
+		int32_t value = 0;
+
+		if (param != PARAM_INVALID && param_get(param, &value) == PX4_OK && value == kTelem4PortConfig) {
+			return true;
+		}
+	}
+
+	return false;
 }
 
 bool LedPanel::openSerial()
 {
-	const int32_t index = math::constrain(_param_serial.get(), static_cast<int32_t>(0), static_cast<int32_t>(7));
+	const int32_t index = _param_serial.get();
 
 	// 灯板只接在 TX8/UART8（/dev/ttyS7）上。其它口是 TELEM / GPS / RC，
 	// 绝不能被灯板以 O_RDWR 抢走 —— 那会让 MAVLink 或 GPS 直接起不来。
@@ -72,22 +101,25 @@ bool LedPanel::openSerial()
 		return false;
 	}
 
-	if (index != _serial_index) {
-		snprintf(_port, sizeof(_port), "/dev/ttyS%" PRId32, index);
-		_serial_index = static_cast<uint8_t>(index);
+	if (_serial_reserved_at_start || serialConfiguredForOtherDriver()) {
+		if (!_open_warned) {
+			_open_warned = true;
+			PX4_ERR("TX8 is assigned to another driver; release TELEM4 and reboot before enabling the LED panel");
+		}
+
+		return false;
 	}
 
 	// 用 O_RDWR：NuttX 的部分串口驱动对只写打开不友好，而 UART8 的 RX 脚本来就在。
 	// 加 O_NONBLOCK：灯板只是附加功能，绝不允许一次 write 卡住 lp 工作队列。
-	_fd = ::open(_port, O_RDWR | O_NOCTTY | O_NONBLOCK);
+	_fd = ::open(kLedPanelPort, O_RDWR | O_NOCTTY | O_NONBLOCK);
 
 	if (_fd < 0) {
 		const int err = errno;
 
 		if (!_open_warned) {
 			_open_warned = true;
-			PX4_ERR("open %s failed (%d). TX8 is UART8; if MAVLink still owns it set MAV_2_CONFIG=0",
-				_port, err);
+			PX4_ERR("open %s failed (%d)", kLedPanelPort, err);
 		}
 
 		return false;
@@ -95,20 +127,23 @@ bool LedPanel::openSerial()
 
 	// 115200 8N1，和灯板固件一致
 	termios uart_config{};
-	tcgetattr(_fd, &uart_config);
 
-	uart_config.c_oflag &= ~ONLCR;         // 不要自动补 CR
-	uart_config.c_cflag &= ~CSIZE;
+	if (tcgetattr(_fd, &uart_config) < 0) {
+		PX4_ERR("failed to read settings for %s", kLedPanelPort);
+		closeSerial();
+		return false;
+	}
+
+	uart_config.c_iflag = 0;
+	uart_config.c_oflag = 0;               // 二进制协议不能做字符转换
+	uart_config.c_lflag = 0;
+	uart_config.c_cflag &= ~(CSIZE | PARENB | CSTOPB | CRTSCTS);
 	uart_config.c_cflag |= CS8;            // 8 数据位
-	uart_config.c_cflag &= ~PARENB;        // 无校验
-	uart_config.c_cflag &= ~CSTOPB;        // 1 停止位
 	uart_config.c_cflag |= (CLOCAL | CREAD);
 
-	cfsetispeed(&uart_config, B115200);
-	cfsetospeed(&uart_config, B115200);
-
-	if (tcsetattr(_fd, TCSANOW, &uart_config) < 0) {
-		PX4_ERR("failed to configure %s", _port);
+	if (cfsetispeed(&uart_config, B115200) < 0 || cfsetospeed(&uart_config, B115200) < 0
+	    || tcsetattr(_fd, TCSANOW, &uart_config) < 0) {
+		PX4_ERR("failed to configure %s", kLedPanelPort);
 		closeSerial();
 		return false;
 	}
@@ -116,7 +151,7 @@ bool LedPanel::openSerial()
 	_open_warned = false;
 	_last_mode = 0xFF;
 	_last_status = 0xFF;
-	PX4_INFO("led panel on %s", _port);
+	PX4_INFO("led panel on %s", kLedPanelPort);
 	return true;
 }
 
@@ -152,6 +187,17 @@ bool LedPanel::writeFrame(uint8_t cmd, const uint8_t *data, uint8_t len)
 	frame[4 + len] = sum;
 
 	const int expected = 5 + len;
+
+#if defined(__PX4_NUTTX)
+	// Avoid queuing a truncated binary frame when the nonblocking UART buffer is full.
+	int free_bytes = 0;
+
+	if (ioctl(_fd, FIONSPACE, (unsigned long)&free_bytes) < 0 || free_bytes < expected) {
+		_tx_errors++;
+		return false;
+	}
+#endif
+
 	const int written = static_cast<int>(::write(_fd, frame, expected));
 
 	if (written != expected) {
@@ -206,6 +252,10 @@ int LedPanel::switchPosition(int32_t channel) const
 	}
 
 	const float aux = auxValue(static_cast<uint8_t>(channel));
+
+	if (!PX4_ISFINITE(aux)) {
+		return -1;
+	}
 
 	if (aux > 0.33f) {
 		return 0;   // 上
@@ -361,23 +411,25 @@ void LedPanel::pushState(uint8_t mode, uint8_t status, uint8_t code, uint8_t fla
 {
 	const hrt_abstime now = hrt_absolute_time();
 	const bool heartbeat_due = (_last_tx == 0) || (now - _last_tx > kHeartbeatUs);
-	bool sent = false;
 
 	// 模式帧：变化时发，或心跳到期时重发（灯板靠它重置失联看门狗）
 	if (mode != _last_mode || heartbeat_due) {
 		const uint8_t data[1] {mode};
 
-		if (writeFrame(0x01, data, 1)) {
-			_last_mode = mode;
-			sent = true;
+		if (!writeFrame(0x01, data, 1)) {
+			return;
 		}
+
+		_last_mode = mode;
+		_last_status = 0xFF; // 进入状态模式或心跳重发后，必须同步子状态
+		_last_tx = now;
 	}
 
 	// 一般模式下再补一帧子状态。
 	// 心跳到期时也要重发：灯板可能中途掉电重启，只发模式帧会让它一直停在"启动红灯"，
 	// 而 PX4 这边因为状态没变不会再发 CMD 0x02。
 	if (mode == led_panel::ModeStatus
-	    && (status != _last_status || code != _last_code || flags != _last_flags || heartbeat_due)) {
+	    && (status != _last_status || code != _last_code || flags != _last_flags)) {
 		// LEN = 3：子状态 / 错误编号 / 运行时标志
 		const uint8_t data[3] {status, code, flags};
 
@@ -385,12 +437,7 @@ void LedPanel::pushState(uint8_t mode, uint8_t status, uint8_t code, uint8_t fla
 			_last_status = status;
 			_last_code = code;
 			_last_flags = flags;
-			sent = true;
 		}
-	}
-
-	if (sent) {
-		_last_tx = now;
 	}
 }
 
@@ -401,10 +448,6 @@ void LedPanel::Run()
 		closeSerial();
 		exit_and_cleanup();
 		return;
-	}
-
-	if (_start_time == 0) {
-		_start_time = hrt_absolute_time();
 	}
 
 	if (_parameter_update_sub.updated()) {
@@ -438,6 +481,10 @@ void LedPanel::Run()
 		if (_fd < 0) {
 			return;
 		}
+	}
+
+	if (_start_time == 0) {
+		_start_time = now;
 	}
 
 	_category = selectedCategory();
@@ -503,7 +550,7 @@ int LedPanel::task_spawn(int argc, char *argv[])
 
 int LedPanel::print_status()
 {
-	PX4_INFO("port: %s  fd: %d  serial: %" PRId32, _port, _fd, _param_serial.get());
+	PX4_INFO("port: %s  fd: %d  serial: %" PRId32, kLedPanelPort, _fd, _param_serial.get());
 	PX4_INFO("enabled: %" PRId32, _param_en.get());
 	PX4_INFO("category switch: ch=%" PRId32 " hi=%" PRId32 " mid=%" PRId32 " lo=%" PRId32 " fixed=%" PRId32,
 		 _param_cat_ch.get(), _param_cat_hi.get(), _param_cat_mid.get(), _param_cat_lo.get(), _param_cat.get());
@@ -566,7 +613,7 @@ Two runtime flags override the sub state:
   battery low     all red / all blue alternating at 1.67 Hz; highest priority
 
 Requires TX8 to be free: MAV_2_CONFIG defaults to TELEM4 (= UART8), so set
-MAV_2_CONFIG = 0 before using this module.
+MAV_2_CONFIG = 0 and reboot before using this module.
 )DESCR_STR");
 
 	PRINT_MODULE_USAGE_NAME("led_panel", "system");

@@ -129,6 +129,7 @@ private:
 
 	void parametersUpdated();
 	bool openSerial();
+	static bool serialConfiguredForOtherDriver();
 	void closeSerial();
 	bool writeFrame(uint8_t cmd, const uint8_t *data, uint8_t len);
 	void pushState(uint8_t mode, uint8_t status, uint8_t code, uint8_t flags);
@@ -172,8 +173,7 @@ private:
 	)
 
 	int _fd{-1};
-	char _port[16]{};
-	uint8_t _serial_index{0xFF};
+	const bool _serial_reserved_at_start;
 
 	// 启动序列：全红 -> 自检 -> 交给拨杆/参数
 	hrt_abstime _start_time{0};

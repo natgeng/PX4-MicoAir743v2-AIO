@@ -258,7 +258,8 @@ void FlipRecovery::Run()
 		requestExitMode();
 	}
 
-	publishControl(_plan, _param_out_direct.get());
+	// Outside ground recovery, the regular control allocator owns actuator_motors.
+	publishControl(_plan, _param_out_direct.get() && _mode_active && _safe);
 	publishStatus(_plan);
 }
 

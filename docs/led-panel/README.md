@@ -25,7 +25,7 @@ PC1 本身还是 **FT（5 V 耐受）** 引脚。
 
 | 参数 | 默认 | 说明 |
 |---|---|---|
-| `LED_EN` | **0** | 总开关。**默认关闭**：灯板是附加功能，不装灯板时不应该去碰串口。置 0 会关闭串口，把 TX8 还给 MAVLink |
+| `LED_EN` | **0** | 总开关。**默认关闭**：灯板是附加功能，不装灯板时不应该去碰串口。置 0 会关闭串口；恢复 MAVLink 配置后需重启才能启动对应实例 |
 | `LED_SERIAL` | **7** | **只接受 7**（TX8 = UART8 = ttyS7）。填其它值模块直接拒绝：那些口是 TELEM / GPS / RC，被灯板以 O_RDWR 占掉会让 MAVLink 或 GPS 起不来 |
 | `LED_CAT_CH` | 0 | **主拨杆**通道。0 = 不接（走 `LED_CAT`）；1..6 = aux1..aux6 |
 | `LED_CAT_HI` | **1** | 主拨杆**上** → 类别 1 常亮 |
@@ -118,17 +118,17 @@ resolved: category 2 sub 0 -> mode 7
 **第四步（重要）：先释放 TX8**
 
 TX8（UART8）出厂默认被 MAVLink 实例 2 占用（`rc.board_defaults` 里 `MAV_2_CONFIG = 104`）。
-不释放的话模块打不开串口，日志会报：
+NuttX 允许同一个串口被多次打开，所以灯板会主动检查其他驱动的 TELEM4 配置并拒绝冲突，日志会报：
 
 ```
-[led_panel] open /dev/ttyS7 failed (16). TX8 is UART8; if MAVLink still owns it set MAV_2_CONFIG=0
+[led_panel] TX8 is assigned to another driver; release TELEM4 and reboot before enabling the LED panel
 ```
 
 ```
 param set MAV_2_CONFIG 0
 ```
 
-设完重启飞控（MAVLink 实例只在启动时按参数创建）。
+设完重启飞控（MAVLink 实例只在启动时按参数创建）。如果其他串口驱动也配置为 TELEM4，同样需要解除该配置；不要手动启动其他驱动占用灯板的串口。
 
 > **灯板只允许占用 TX8（`LED_SERIAL=7`）**。以前可以填 0..6 去抢 TELEM / GPS 口，
 > 那会让 MAVLink 或 GPS 直接起不来 —— 现在模块会拒绝打开并报错。
@@ -238,7 +238,7 @@ A5 5A 02 03 03 00 02 0A   已解锁 + 电量低
 灯板固件对 `LEN` 做了兼容：`LEN = 2` 的老帧（只有子状态 + 原因码）照旧能收，
 缺的标志按 0 处理。
 
-**发送策略**：状态变化时立刻发；状态不变时每 **2 s** 重发一帧模式，
+**发送策略**：状态变化时立刻发；每 **2 s** 重发模式帧，模式 7 同时重发子状态，
 灯板 3 s 收不到任何二进制帧就退回红常亮（失联兜底）。
 
 ---
@@ -282,7 +282,7 @@ listener battery_status -n 1
 | 文件 | 内容 |
 |---|---|
 | `src/modules/led_panel/LedPanel.cpp` / `.hpp` | 状态判决 + 串口收发 + 心跳 |
-| `src/modules/led_panel/led_panel_params.c` | 8 个 `LED_*` 参数 |
+| `src/modules/led_panel/led_panel_params.c` | 13 个 `LED_*` 参数 |
 | `src/modules/led_panel/CMakeLists.txt` / `Kconfig` | 构建与 `MODULES_LED_PANEL` 开关 |
 
 **PX4 侧（修改）**

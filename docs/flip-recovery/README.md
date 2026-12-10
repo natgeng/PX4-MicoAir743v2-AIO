@@ -117,7 +117,7 @@ from px4_msgs.msg import VehicleCommand
 cmd.command = VehicleCommand.VEHICLE_CMD_NAV_LAND
 
 # 本功能：发翻正
-cmd.command = 10071      # VEHICLE_CMD_SET_NAV_STATE
+cmd.command = VehicleCommand.VEHICLE_CMD_SET_NAV_STATE
 cmd.param1  = 16.0       # NAVIGATION_STATE_FLIP_RECOVERY
 ```
 
@@ -126,7 +126,7 @@ cmd.param1  = 16.0       # NAVIGATION_STATE_FLIP_RECOVERY
 ```python
 cmd = VehicleCommand()
 cmd.timestamp        = int(self.get_clock().now().nanoseconds / 1000)
-cmd.command          = 10071
+cmd.command          = VehicleCommand.VEHICLE_CMD_SET_NAV_STATE
 cmd.param1           = 16.0
 cmd.target_system    = 1
 cmd.target_component = 1
@@ -134,7 +134,7 @@ cmd.from_external    = True
 self.cmd_pub.publish(cmd)
 ```
 
-> `10071` 是 PX4 内部的 `VEHICLE_CMD_SET_NAV_STATE`，直接给 `nav_state` 数值，
+> `VEHICLE_CMD_SET_NAV_STATE` 在本分支的值为 `100001`，直接给 `nav_state` 数值，
 > 不用换算 `custom_mode` 位域。
 > 想用标准写法也行：`command = 176`（DO_SET_MODE）+ `param1 = 1` + `param2 = 12`。
 
@@ -148,8 +148,8 @@ commander mode flip
 
 ## 5. 执行结果回传（给上位机）
 
-翻正结束后模块会持续发布 `flip_recovery_status`，上位机订阅它就知道"这一步做完了没有"，
-**不需要轮询 `nav_state`，也不用读日志**。
+翻正结束后模块会持续发布 uORB `flip_recovery_status`，可在板上用 `listener flip_recovery_status` 查看。
+默认的 uXRCE-DDS 布局未转发该话题；下方 ROS 2 示例需要在 PX4 和上位机都接入同名消息及话题。
 
 ```
 uint8 state        # IDLE / RAMP / HOLD / COAST / DONE / FAILED

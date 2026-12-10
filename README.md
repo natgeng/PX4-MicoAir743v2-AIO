@@ -1,4 +1,6 @@
-# `feat/flip-recovery` — 反乌龟 / 侧翻自动纠正
+# `feat/led-panel` — 外接状态灯板与地面翻正
+
+本分支包含 [TX8 状态灯板](docs/led-panel/README.md)、地面翻正和 BDShot 修复。
 
 > 落地侧翻或倒扣后，用一个**原生飞行模式**接管电机，按当前姿态自动选出高位/低位电机，
 > 把机身翻回正立，然后自动切回常规模式。
@@ -9,8 +11,7 @@
 > **2026-12-06 安全加固**：空中禁止切入翻正模式、任意模式可用遥控上锁、
 > 翻正期间禁止改写电调方向/3D、灯板默认不占串口。详见 [第 7 节](#7-本轮安全加固2026-12-06)。
 
-分支关系：`v1.17.0` → `fix/bdshot-micoair743v2-aio`（BDShot 修复）→ **本分支**
-（已包含 bdshot 修复，可独立编译刷机）
+本分支基于 `v1.17.0`，包含 BDShot 修复和 `feat/flip-recovery` 的地面翻正功能。
 
 | 项目 | 值 |
 |---|---|
@@ -61,7 +62,7 @@ param save
 | `FLIP_TIME` | 3.0 | 0.2–5.0 | 总出力时长上限（s） |
 | `FLIP_MIN_PROG` | 3.0 | 0–30 | 进度检查阈值（度） |
 | `FLIP_PROG_T` | 0.80 | 0.2–2.0 | 多久后开始查进度（s） |
-| `FLIP_OUT_DIRECT` | 0 | bool | 1 = 台架直发 `actuator_motors` |
+| `FLIP_OUT_DIRECT` | 0 | bool | 1 = 仅在地面翻正模式且满足安全条件时直发 `actuator_motors`，用于台架 |
 
 > `FLIP_RC_CONFIRM`（遥控 aux 二次确认）已随遥控路径一起删除。
 
@@ -87,7 +88,7 @@ from px4_msgs.msg import VehicleCommand
 
 cmd = VehicleCommand()
 cmd.timestamp        = int(self.get_clock().now().nanoseconds / 1000)
-cmd.command          = 10071     # VEHICLE_CMD_SET_NAV_STATE
+cmd.command          = VehicleCommand.VEHICLE_CMD_SET_NAV_STATE
 cmd.param1           = 16.0      # NAVIGATION_STATE_FLIP_RECOVERY
 cmd.target_system    = 1
 cmd.target_component = 1
@@ -97,7 +98,7 @@ self.cmd_pub.publish(cmd)
 
 对比发降落只差一行：那边是 `cmd.command = VehicleCommand.VEHICLE_CMD_NAV_LAND`。
 
-> `10071` 直接给 `nav_state` 数值，不用换算 `custom_mode` 位域。
+> `VEHICLE_CMD_SET_NAV_STATE` 在本分支的值是 `100001`，直接给 `nav_state` 数值，不用换算 `custom_mode` 位域。
 
 ### C. 板载命令行
 
@@ -107,8 +108,7 @@ commander mode flip
 
 ## 4. 执行结果回传
 
-翻正结束（成功或失败）后模块持续发布 `flip_recovery_status`，上位机订阅它就能发下一步，
-不用轮询 `nav_state`、不用读日志：
+翻正结束（成功或失败）后模块持续发布 uORB `flip_recovery_status`。当前默认的 uXRCE-DDS 布局未转发该话题；以下示例需要在 PX4 和上位机都接入同名消息及话题：
 
 ```python
 from px4_msgs.msg import FlipRecoveryStatus
@@ -309,7 +309,8 @@ critical 日志 `Disarmed in flight by <原因>`。
 |---|---|
 | `LED_EN` 默认 **0** | 不装灯板时模块直接 return，不碰任何串口、不刷错误日志 |
 | `LED_SERIAL` 只接受 **7** | 填其它值直接拒绝打开，避免以 `O_RDWR` 抢走 TELEM / GPS 口导致 MAVLink 或 GPS 起不来 |
-| 串口 `O_NONBLOCK` | 一次 `write()` 永远不会卡住 lp 工作队列 |
+| TX8 冲突检查 | 其他驱动配置到 TELEM4 时，灯板不打开串口 |
+| 串口 `O_NONBLOCK` | 发送缓冲容不下完整帧时，留到下次调度重试 |
 | 重连节流 1 s | 打不开也只报一次错，不刷屏 |
 
 要用灯板：`MAV_2_CONFIG=0`（让出 TX8）+ `LED_EN=1` + 重启。
